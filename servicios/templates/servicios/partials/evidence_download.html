@@ -1,0 +1,45 @@
+<section class="card evidence-download-panel">
+
+    <h3>Descarga de evidencias</h3>
+
+    <p class="evidence-download-count">
+        <strong>
+            {{ evidence_captured }} de {{ evidence_total }}
+        </strong>
+        fotografías registradas.
+    </p>
+
+    {% if evidence_captured %}
+
+        <p class="muted">
+            Descarga todas las fotografías capturadas,
+            incluyendo las obligatorias y opcionales,
+            organizadas por etapa.
+        </p>
+
+        <a
+            id="evidence-download-link"
+            class="button evidence-download-button"
+            href="{% url 'servicios:job_evidence_download' job.pk %}"
+        >
+            Descargar evidencias (.zip)
+        </a>
+
+    {% else %}
+
+        <p class="muted">
+            Aún no existen fotografías para descargar.
+        </p>
+
+        <button
+            id="evidence-download-disabled"
+            class="evidence-download-button"
+            type="button"
+            disabled
+        >
+            Descargar evidencias (.zip)
+        </button>
+
+    {% endif %}
+
+</section>

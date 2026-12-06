@@ -1,8 +1,12 @@
 
 import io
+import uuid
 import tempfile
 
 from PIL import Image
+from zipfile import ZipFile
+
+from django.contrib.auth.models import AnonymousUser
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
@@ -13,7 +17,15 @@ from django.db import IntegrityError, transaction
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from .services import create_job, reassign_job, create_template_photo
+from .services import (
+    create_job,
+    reassign_job,
+    create_template_photo,
+    capture_job_photo,
+    complete_job,
+    can_download_job_evidence,
+    generate_job_evidence_zip,
+)
 from .models import Job, JobPhotoSlot, JobAssignment
 from grupos.services import create_group
 from grupos.models import GroupMember
@@ -1604,3 +1616,1099 @@ class GroupJobReassignmentViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Sitio de prueba")
+
+
+class JobEvidenceTestBase(TestCase):
+
+    def setUp(self):
+
+        # Aislar el almacenamiento de fotografías.
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+
+        media_override = override_settings(
+            MEDIA_ROOT=self.temp_dir.name,
+        )
+
+        media_override.enable()
+        self.addCleanup(media_override.disable)
+
+        # Crear usuarios de prueba.
+        self.admin = User.objects.create_user(
+            username="admin_evidencias",
+            email="admin_evidencias@example.com",
+            password="Test12345!",
+        )
+
+        self.member = User.objects.create_user(
+            username="tecnico_evidencias",
+            email="tecnico_evidencias@example.com",
+            password="Test12345!",
+        )
+
+        self.other_member = User.objects.create_user(
+            username="otro_integrante",
+            email="otro_integrante@example.com",
+            password="Test12345!",
+        )
+
+        self.outsider = User.objects.create_user(
+            username="usuario_externo",
+            email="usuario_externo@example.com",
+            password="Test12345!",
+        )
+
+        # Crear grupo de trabajo.
+        self.group = create_group(
+            user=self.admin,
+            name="Cuadrilla de evidencias",
+        )
+
+        for member in (self.member, self.other_member):
+            GroupMember.objects.create(
+                group=self.group,
+                user=member,
+                role=GroupMember.Role.MEMBER,
+            )
+
+        # Crear un grupo independiente.
+        self.other_group = create_group(
+            user=self.outsider,
+            name="Cuadrilla externa",
+        )
+
+        # Crear plantilla.
+        self.template = Template.objects.create(
+            owner=self.admin,
+            name="Instalación MW",
+        )
+
+        # Crear requisitos de las tres etapas.
+        TemplatePhoto.objects.create(
+            template=self.template,
+            position=1,
+            title="Vista general",
+            stage=TemplatePhoto.Stage.BEFORE,
+        )
+
+        TemplatePhoto.objects.create(
+            template=self.template,
+            position=2,
+            title="Montaje de antena",
+            stage=TemplatePhoto.Stage.DURING,
+        )
+
+        TemplatePhoto.objects.create(
+            template=self.template,
+            position=3,
+            title="Instalación final",
+            stage=TemplatePhoto.Stage.AFTER,
+        )
+
+        TemplatePhoto.objects.create(
+            template=self.template,
+            position=4,
+            title="Fotografía adicional",
+            stage=TemplatePhoto.Stage.AFTER,
+            is_required=False,
+        )
+
+        # Crear trabajo grupal.
+        self.job = create_job(
+            user=self.admin,
+            template=self.template,
+            group=self.group,
+            assigned_to=self.member,
+            site_name="Sitio Norte",
+        )
+
+    def make_image(
+        self,
+        name="foto.png",
+        color="blue",
+    ):
+
+        buffer = io.BytesIO()
+
+        Image.new(
+            "RGB",
+            (20, 20),
+            color=color,
+        ).save(buffer, format="PNG")
+
+        return SimpleUploadedFile(
+            name,
+            buffer.getvalue(),
+            content_type="image/png",
+        )
+
+    def capture_photo(
+        self,
+        position=1,
+        color="blue",
+        job=None,
+        user=None,
+    ):
+
+        job = job or self.job
+        user = user or self.member
+
+        slot = job.photo_slots.get(
+            position=position,
+        )
+
+        photo = self.make_image(
+            name=f"foto_{position}.png",
+            color=color,
+        )
+
+        original_bytes = photo.read()
+        photo.seek(0)
+
+        capture_job_photo(
+            slot=slot,
+            user=user,
+            photo=photo,
+        )
+
+        return original_bytes
+
+    def read_evidence_zip(self, user, job=None):
+
+        job = job or self.job
+
+        zip_buffer, filename = generate_job_evidence_zip(
+            job=job,
+            user=user,
+        )
+
+        with zip_buffer:
+            with ZipFile(zip_buffer, mode="r") as archive:
+
+                self.assertIsNone(archive.testzip())
+
+                files = {
+                    name: archive.read(name)
+                    for name in archive.namelist()
+                }
+
+        return filename, files
+
+
+class JobEvidenceDownloadTests(JobEvidenceTestBase):
+    def test_individual_owner_can_download(self):
+
+        job = create_job(
+            user=self.admin,
+            template=self.template,
+            site_name="Sitio individual",
+        )
+
+        self.capture_photo(
+            job=job,
+            user=self.admin,
+        )
+
+        filename, files = self.read_evidence_zip(
+            user=self.admin,
+            job=job,
+        )
+
+        self.assertTrue(filename.endswith(".zip"))
+        self.assertEqual(len(files), 1)
+
+    def test_assigned_member_can_download(self):
+
+        self.capture_photo()
+
+        filename, files = self.read_evidence_zip(
+            user=self.member,
+        )
+
+        self.assertTrue(filename.endswith(".zip"))
+        self.assertEqual(len(files), 1)
+
+    def test_group_admin_can_download(self):
+
+        self.capture_photo()
+
+        filename, files = self.read_evidence_zip(
+            user=self.admin,
+        )
+
+        self.assertTrue(filename.endswith(".zip"))
+        self.assertEqual(len(files), 1)
+
+    def test_other_member_cannot_download(self):
+
+        self.capture_photo()
+
+        with self.assertRaises(PermissionDenied):
+            generate_job_evidence_zip(
+                job=self.job,
+                user=self.other_member,
+            )
+
+    def test_external_admin_cannot_download(self):
+
+        self.capture_photo()
+
+        with self.assertRaises(PermissionDenied):
+            generate_job_evidence_zip(
+                job=self.job,
+                user=self.outsider,
+            )
+
+    def test_other_user_cannot_download_individual_job(self):
+
+        job = create_job(
+            user=self.admin,
+            template=self.template,
+            site_name="Sitio privado",
+        )
+
+        self.capture_photo(
+            job=job,
+            user=self.admin,
+        )
+
+        with self.assertRaises(PermissionDenied):
+            generate_job_evidence_zip(
+                job=job,
+                user=self.member,
+            )
+
+    def test_anonymous_user_cannot_download(self):
+
+        self.capture_photo()
+
+        with self.assertRaises(PermissionDenied):
+            generate_job_evidence_zip(
+                job=self.job,
+                user=AnonymousUser(),
+            )
+
+    def test_cannot_download_empty_job(self):
+
+        with self.assertRaises(ValidationError):
+            generate_job_evidence_zip(
+                job=self.job,
+                user=self.member,
+            )
+
+    def test_download_partial_evidence(self):
+
+        self.capture_photo(position=1)
+        self.capture_photo(position=3)
+
+        filename, files = self.read_evidence_zip(
+            user=self.member,
+        )
+
+        self.assertEqual(len(files), 2)
+
+        self.assertIn(
+            "01_Antes/01_vista-general.png",
+            files,
+        )
+
+        self.assertIn(
+            "03_Despues/03_instalacion-final.png",
+            files,
+        )
+
+        self.assertNotIn(
+            "02_Durante/02_montaje-de-antena.png",
+            files,
+        )
+
+    def test_zip_organizes_photos_by_stage(self):
+
+        for position in (1, 2, 3, 4):
+            self.capture_photo(position=position)
+
+        filename, files = self.read_evidence_zip(
+            user=self.member,
+        )
+
+        expected_files = {
+            "01_Antes/01_vista-general.png",
+            "02_Durante/02_montaje-de-antena.png",
+            "03_Despues/03_instalacion-final.png",
+            "03_Despues/04_fotografia-adicional.png",
+        }
+
+        self.assertEqual(
+            set(files),
+            expected_files,
+        )
+
+    def test_zip_uses_safe_filenames(self):
+
+        slot = self.job.photo_slots.get(position=1)
+
+        slot.title = "../../Conexión eléctrica: Área #1"
+        slot.save(update_fields=["title"])
+
+        self.capture_photo(position=1)
+
+        filename, files = self.read_evidence_zip(
+            user=self.member,
+        )
+
+        self.assertIn(
+            "01_Antes/01_conexion-electrica-area-1.png",
+            files,
+        )
+
+        self.assertNotIn("..", filename)
+        self.assertNotIn("/", filename)
+        self.assertNotIn("\\", filename)
+
+        self.assertEqual(len(files), 1)
+
+    def test_zip_contains_only_latest_photo(self):
+
+        original_bytes = self.capture_photo(
+            position=1,
+            color="blue",
+        )
+
+        slot = self.job.photo_slots.get(position=1)
+
+        old_name = slot.photo_path.name
+        storage = slot.photo_path.storage
+
+        with self.captureOnCommitCallbacks(execute=True):
+
+            replacement_bytes = self.capture_photo(
+                position=1,
+                color="red",
+            )
+
+        filename, files = self.read_evidence_zip(
+            user=self.member,
+        )
+
+        archived_bytes = files[
+            "01_Antes/01_vista-general.png"
+        ]
+
+        self.assertEqual(len(files), 1)
+
+        self.assertEqual(
+            archived_bytes,
+            replacement_bytes,
+        )
+
+        self.assertNotEqual(
+            archived_bytes,
+            original_bytes,
+        )
+
+        self.assertFalse(storage.exists(old_name))
+
+    def test_zip_preserves_original_image_bytes(self):
+
+        original_bytes = self.capture_photo(
+            position=1,
+        )
+
+        filename, files = self.read_evidence_zip(
+            user=self.member,
+        )
+
+        archived_bytes = files[
+            "01_Antes/01_vista-general.png"
+        ]
+
+        self.assertEqual(
+            archived_bytes,
+            original_bytes,
+        )
+
+        with Image.open(
+            io.BytesIO(archived_bytes)
+        ) as image:
+
+            self.assertEqual(image.size, (20, 20))
+            self.assertEqual(image.format, "PNG")
+
+    def test_completed_job_can_be_downloaded(self):
+
+        for position in (1, 2, 3):
+            self.capture_photo(position=position)
+
+        complete_job(
+            job=self.job,
+            user=self.member,
+        )
+
+        self.job.refresh_from_db()
+
+        self.assertEqual(
+            self.job.status,
+            Job.Status.COMPLETED,
+        )
+
+        for user in (self.member, self.admin):
+
+            with self.subTest(user=user.username):
+
+                filename, files = self.read_evidence_zip(
+                    user=user,
+                )
+
+                self.assertEqual(len(files), 3)
+
+    def test_missing_image_raises_validation_error(self):
+
+        self.capture_photo(position=1)
+        self.capture_photo(position=2)
+
+        slot = self.job.photo_slots.get(position=2)
+
+        slot.photo_path.storage.delete(
+            slot.photo_path.name,
+        )
+
+        with self.assertRaises(ValidationError):
+            generate_job_evidence_zip(
+                job=self.job,
+                user=self.member,
+            )
+
+    def test_reassignment_updates_download_permissions(self):
+
+        original_bytes = self.capture_photo()
+
+        reassign_job(
+            job=self.job,
+            user=self.admin,
+            new_assignee=self.other_member,
+        )
+
+        # El responsable anterior pierde el acceso.
+        with self.assertRaises(PermissionDenied):
+            generate_job_evidence_zip(
+                job=self.job,
+                user=self.member,
+            )
+
+        # El nuevo responsable conserva las evidencias.
+        filename, files = self.read_evidence_zip(
+            user=self.other_member,
+        )
+
+        self.assertEqual(
+            files["01_Antes/01_vista-general.png"],
+            original_bytes,
+        )
+
+        # El administrador conserva sus permisos.
+        self.job.refresh_from_db()
+
+        self.assertTrue(
+            can_download_job_evidence(
+                job=self.job,
+                user=self.admin,
+            )
+        )
+
+    def test_download_does_not_modify_job(self):
+
+        self.capture_photo(position=1)
+
+        self.job.refresh_from_db()
+
+        original_job = Job.objects.filter(
+            pk=self.job.pk,
+        ).values().get()
+
+        original_slots = list(
+            self.job.photo_slots
+            .order_by("position")
+            .values()
+        )
+
+        original_assignments = list(
+            self.job.assignments
+            .order_by("assigned_at")
+            .values()
+        )
+
+        self.read_evidence_zip(
+            user=self.member,
+        )
+
+        self.assertEqual(
+            Job.objects.filter(
+                pk=self.job.pk,
+            ).values().get(),
+            original_job,
+        )
+
+        self.assertEqual(
+            list(
+                self.job.photo_slots
+                .order_by("position")
+                .values()
+            ),
+            original_slots,
+        )
+
+        self.assertEqual(
+            list(
+                self.job.assignments
+                .order_by("assigned_at")
+                .values()
+            ),
+            original_assignments,
+        )
+
+
+class JobEvidenceViewTests(JobEvidenceTestBase):
+
+    def setUp(self):
+
+        super().setUp()
+
+        self.url = reverse(
+            "servicios:job_evidence_download",
+            args=[self.job.pk],
+        )
+
+        self.detail_url = reverse(
+            "servicios:job_detail",
+            args=[self.job.pk],
+        )
+
+        self.group_detail_url = reverse(
+            "servicios:group_job_detail",
+            args=[self.group.pk, self.job.pk],
+        )
+
+        self.client.force_login(self.member)
+
+    def assert_zip_response(self, response):
+
+        self.assertEqual(response.status_code, 200)
+
+        self.assertEqual(
+            response["Content-Type"],
+            "application/zip",
+        )
+
+        self.assertTrue(response.streaming)
+
+        self.assertIn(
+            "attachment",
+            response["Content-Disposition"],
+        )
+
+        self.assertIn(
+            ".zip",
+            response["Content-Disposition"],
+        )
+
+        self.assertIn(
+            "no-store",
+            response["Cache-Control"],
+        )
+
+        try:
+            content = b"".join(
+                response.streaming_content
+            )
+        finally:
+            response.close()
+
+        with ZipFile(io.BytesIO(content)) as archive:
+
+            self.assertIsNone(archive.testzip())
+
+            return {
+                name: archive.read(name)
+                for name in archive.namelist()
+            }
+
+    def test_assigned_member_can_download_zip(self):
+
+        original_bytes = self.capture_photo()
+
+        response = self.client.get(self.url)
+
+        files = self.assert_zip_response(response)
+
+        self.assertEqual(
+            files,
+            {
+                "01_Antes/01_vista-general.png":
+                    original_bytes,
+            },
+        )
+
+    def test_group_admin_can_download_zip(self):
+
+        original_bytes = self.capture_photo()
+
+        self.client.force_login(self.admin)
+
+        response = self.client.get(self.url)
+
+        files = self.assert_zip_response(response)
+
+        self.assertEqual(
+            files["01_Antes/01_vista-general.png"],
+            original_bytes,
+        )
+
+    def test_individual_owner_can_download_zip(self):
+
+        job = create_job(
+            user=self.admin,
+            template=self.template,
+            site_name="Sitio individual",
+        )
+
+        original_bytes = self.capture_photo(
+            job=job,
+            user=self.admin,
+        )
+
+        self.client.force_login(self.admin)
+
+        response = self.client.get(
+            reverse(
+                "servicios:job_evidence_download",
+                args=[job.pk],
+            )
+        )
+
+        files = self.assert_zip_response(response)
+
+        self.assertEqual(
+            files["01_Antes/01_vista-general.png"],
+            original_bytes,
+        )
+
+    def test_other_member_cannot_download(self):
+
+        self.capture_photo()
+
+        self.client.force_login(
+            self.other_member
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            404,
+        )
+
+    def test_external_admin_cannot_download(self):
+
+        self.capture_photo()
+
+        self.client.force_login(
+            self.outsider
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            404,
+        )
+
+    def test_download_requires_login(self):
+
+        self.capture_photo()
+
+        self.client.logout()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            302,
+        )
+
+        self.assertIn(
+            "next=",
+            response.url,
+        )
+
+    def test_nonexistent_job_returns_404(self):
+
+        response = self.client.get(
+            reverse(
+                "servicios:job_evidence_download",
+                args=[uuid.uuid4()],
+            )
+        )
+
+        self.assertEqual(
+            response.status_code,
+            404,
+        )
+
+    def test_download_rejects_post(self):
+
+        self.capture_photo()
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            405,
+        )
+
+    def test_empty_job_redirects_member(self):
+
+        response = self.client.get(
+            self.url,
+            follow=True,
+        )
+
+        self.assertRedirects(
+            response,
+            self.detail_url,
+        )
+
+        self.assertContains(
+            response,
+            "El trabajo no contiene evidencias "
+            "para descargar.",
+        )
+
+    def test_empty_job_redirects_admin(self):
+
+        self.client.force_login(self.admin)
+
+        response = self.client.get(
+            self.url,
+            follow=True,
+        )
+
+        self.assertRedirects(
+            response,
+            self.group_detail_url,
+        )
+
+        self.assertContains(
+            response,
+            "El trabajo no contiene evidencias "
+            "para descargar.",
+        )
+
+    def test_missing_photo_redirects_with_error(self):
+
+        self.capture_photo()
+
+        slot = self.job.photo_slots.get(
+            position=1,
+        )
+
+        slot.photo_path.storage.delete(
+            slot.photo_path.name,
+        )
+
+        response = self.client.get(
+            self.url,
+            follow=True,
+        )
+
+        self.assertRedirects(
+            response,
+            self.detail_url,
+        )
+
+        self.assertContains(
+            response,
+            "Una de las evidencias no está "
+            "disponible",
+        )
+
+    def test_reassignment_updates_http_access(self):
+
+        original_bytes = self.capture_photo()
+
+        reassign_job(
+            job=self.job,
+            user=self.admin,
+            new_assignee=self.other_member,
+        )
+
+        # Responsable anterior.
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            404,
+        )
+
+        # Nuevo responsable.
+        self.client.force_login(
+            self.other_member
+        )
+
+        response = self.client.get(self.url)
+
+        files = self.assert_zip_response(response)
+
+        self.assertEqual(
+            files["01_Antes/01_vista-general.png"],
+            original_bytes,
+        )
+
+        # Administrador del grupo.
+        self.client.force_login(self.admin)
+
+        response = self.client.get(self.url)
+
+        files = self.assert_zip_response(response)
+
+        self.assertEqual(
+            files["01_Antes/01_vista-general.png"],
+            original_bytes,
+        )
+
+
+class JobEvidenceInterfaceTests(JobEvidenceTestBase):
+
+    def setUp(self):
+
+        super().setUp()
+
+        self.download_url = reverse(
+            "servicios:job_evidence_download",
+            args=[self.job.pk],
+        )
+
+        self.detail_url = reverse(
+            "servicios:job_detail",
+            args=[self.job.pk],
+        )
+
+        self.group_detail_url = reverse(
+            "servicios:group_job_detail",
+            args=[self.group.pk, self.job.pk],
+        )
+
+    def assert_download_enabled(self, response):
+
+        self.assertEqual(response.status_code, 200)
+
+        self.assertContains(
+            response,
+            'id="evidence-download-link"',
+        )
+
+        self.assertContains(
+            response,
+            f'href="{self.download_url}"',
+        )
+
+        self.assertNotContains(
+            response,
+            'id="evidence-download-disabled"',
+        )
+
+    def assert_download_disabled(self, response):
+
+        self.assertEqual(response.status_code, 200)
+
+        self.assertContains(
+            response,
+            """
+            <button
+                id="evidence-download-disabled"
+                class="evidence-download-button"
+                type="button"
+                disabled
+            >
+                Descargar evidencias (.zip)
+            </button>
+            """,
+            html=True,
+        )
+
+        self.assertNotContains(
+            response,
+            f'href="{self.download_url}"',
+        )
+
+        self.assertContains(
+            response,
+            "Aún no existen fotografías para descargar.",
+        )
+
+    def test_member_download_disabled_without_photos(self):
+
+        self.client.force_login(self.member)
+
+        response = self.client.get(self.detail_url)
+
+        self.assertEqual(
+            response.context["evidence_total"],
+            4,
+        )
+
+        self.assertEqual(
+            response.context["evidence_captured"],
+            0,
+        )
+
+        self.assert_download_disabled(response)
+
+    def test_admin_download_disabled_without_photos(self):
+
+        self.client.force_login(self.admin)
+
+        response = self.client.get(
+            self.group_detail_url,
+        )
+
+        self.assertEqual(
+            response.context["evidence_total"],
+            4,
+        )
+
+        self.assertEqual(
+            response.context["evidence_captured"],
+            0,
+        )
+
+        self.assert_download_disabled(response)
+
+    def test_member_download_includes_optional_photos(self):
+
+        self.capture_photo(position=1)
+        self.capture_photo(position=4)
+
+        self.client.force_login(self.member)
+
+        response = self.client.get(self.detail_url)
+
+        self.assertEqual(
+            response.context["evidence_total"],
+            4,
+        )
+
+        self.assertEqual(
+            response.context["evidence_captured"],
+            2,
+        )
+
+        self.assertEqual(
+            response.context["required_total"],
+            3,
+        )
+
+        self.assertEqual(
+            response.context["required_captured"],
+            1,
+        )
+
+        self.assertEqual(
+            response.context["progress"],
+            33,
+        )
+
+        self.assertContains(
+            response,
+            "<strong>2 de 4</strong>",
+            html=True,
+        )
+
+        self.assert_download_enabled(response)
+
+    def test_admin_download_includes_optional_photos(self):
+
+        self.capture_photo(position=1)
+        self.capture_photo(position=4)
+
+        self.client.force_login(self.admin)
+
+        response = self.client.get(
+            self.group_detail_url,
+        )
+
+        self.assertEqual(
+            response.context["evidence_total"],
+            4,
+        )
+
+        self.assertEqual(
+            response.context["evidence_captured"],
+            2,
+        )
+
+        self.assertContains(
+            response,
+            "<strong>2 de 4</strong>",
+            html=True,
+        )
+
+        self.assert_download_enabled(response)
+
+    def test_member_download_enabled_after_completion(self):
+
+        for position in (1, 2, 3):
+            self.capture_photo(position=position)
+
+        complete_job(
+            job=self.job,
+            user=self.member,
+        )
+
+        self.client.force_login(self.member)
+
+        response = self.client.get(self.detail_url)
+
+        self.assertEqual(
+            response.context["job"].status,
+            Job.Status.COMPLETED,
+        )
+
+        self.assertEqual(
+            response.context["evidence_captured"],
+            3,
+        )
+
+        self.assertEqual(
+            response.context["progress"],
+            100,
+        )
+
+        self.assert_download_enabled(response)
+
+    def test_admin_download_enabled_after_completion(self):
+
+        for position in (1, 2, 3):
+            self.capture_photo(position=position)
+
+        complete_job(
+            job=self.job,
+            user=self.member,
+        )
+
+        self.client.force_login(self.admin)
+
+        response = self.client.get(
+            self.group_detail_url,
+        )
+
+        self.assertEqual(
+            response.context["job"].status,
+            Job.Status.COMPLETED,
+        )
+
+        self.assertEqual(
+            response.context["evidence_captured"],
+            3,
+        )
+
+        self.assert_download_enabled(response)

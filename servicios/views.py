@@ -4,9 +4,17 @@ from django.contrib import messages
 from django.shortcuts import render, redirect, get_object_or_404
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone
-from django.views.decorators.http import require_http_methods, require_POST
-from django.http import HttpResponseBadRequest, Http404
-
+from django.views.decorators.http import (
+    require_http_methods,
+    require_POST,
+    require_GET,
+)
+from django.http import (
+    HttpResponseBadRequest,
+    Http404,
+    FileResponse,
+)
+from django.views.decorators.cache import never_cache
 from grupos.models import GroupMember
 from .forms import TemplateForm, TemplatePhotoForm, JobForm, JobPhotoForm, GroupJobForm, GroupJobReassignForm
 from .models import Template, TemplatePhoto, Job, JobPhotoSlot
@@ -18,6 +26,7 @@ from .services import (
     capture_job_photo,
     complete_job,
     reassign_job,
+    generate_job_evidence_zip,
 )
 
 
@@ -351,6 +360,13 @@ def job_detail(request, pk):
 
     slots = list(job.photo_slots.all())
 
+    evidence_total = len(slots)
+
+    evidence_captured = sum(
+        slot.is_captured
+        for slot in slots
+    )
+
     required_slots = [
         slot for slot in slots
         if slot.is_required
@@ -378,6 +394,8 @@ def job_detail(request, pk):
             "required_total": required_total,
             "required_captured": required_captured,
             "progress": progress,
+            "evidence_total": evidence_total,
+            "evidence_captured": evidence_captured,
         },
     )
 
@@ -569,10 +587,17 @@ def group_job_detail(request, group_pk, job_pk):
         group=membership.group,
     )
 
-    slots = (
+    slots = list(
         job.photo_slots
         .select_related("captured_by")
         .order_by("position")
+    )
+
+    evidence_total = len(slots)
+
+    evidence_captured = sum(
+        slot.is_captured
+        for slot in slots
     )
 
     assignments = (
@@ -589,6 +614,8 @@ def group_job_detail(request, group_pk, job_pk):
             "job": job,
             "slots": slots,
             "assignments": assignments,
+            "evidence_total": evidence_total,
+            "evidence_captured": evidence_captured,
         },
     )
 
@@ -659,4 +686,53 @@ def group_job_reassign(request, group_pk, job_pk):
             "group": membership.group,
             "job": job,
         },
+    )
+
+
+@login_required
+@require_GET
+@never_cache
+def job_evidence_download(request, pk):
+
+    job = get_object_or_404(
+        Job,
+        pk=pk,
+    )
+
+    try:
+        zip_buffer, filename = generate_job_evidence_zip(
+            job=job,
+            user=request.user,
+        )
+
+    except PermissionDenied as error:
+        raise Http404(
+            "Trabajo no encontrado."
+        ) from error
+
+    except ValidationError as error:
+
+        messages.error(
+            request,
+            "; ".join(error.messages),
+        )
+
+        if job.assigned_to_id == request.user.pk:
+
+            return redirect(
+                "servicios:job_detail",
+                pk=job.pk,
+            )
+
+        return redirect(
+            "servicios:group_job_detail",
+            group_pk=job.group_id,
+            job_pk=job.pk,
+        )
+
+    return FileResponse(
+        zip_buffer,
+        as_attachment=True,
+        filename=filename,
+        content_type="application/zip",
     )

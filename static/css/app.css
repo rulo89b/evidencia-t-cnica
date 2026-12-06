@@ -577,3 +577,52 @@ th, td {
         align-items: stretch;
     }
 }
+
+/* ======================================
+   Descarga de evidencias fotograficas
+   ====================================== */
+
+.evidence-download-panel {
+    margin: 20px 0 24px;
+}
+
+.evidence-download-panel h3 {
+    margin: 0 0 12px;
+}
+
+.evidence-download-count {
+    margin: 8px 0;
+    color: var(--muted);
+}
+
+.evidence-download-count strong {
+    font-size: 1.5rem;
+    color: var(--primary);
+}
+
+.evidence-download-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    max-width: 100%;
+    text-align: center;
+}
+
+.evidence-download-button:disabled,
+.evidence-download-button:disabled:hover {
+    background: #e2e8f0;
+    color: var(--muted);
+    cursor: not-allowed;
+    opacity: 1;
+}
+
+@media (max-width: 768px) {
+
+    .evidence-download-button {
+        display: flex;
+        width: 100%;
+        min-height: 48px;
+    }
+
+}
