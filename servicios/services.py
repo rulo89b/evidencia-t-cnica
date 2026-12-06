@@ -3,6 +3,13 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from pathlib import PurePosixPath
+from shutil import copyfileobj
+from tempfile import TemporaryFile
+from zipfile import ZipFile, ZIP_STORED
+
+from django.utils.text import slugify
+
 from grupos.models import GroupMember
 
 from .models import (
@@ -399,3 +406,150 @@ def complete_job(*, job, user):
     )
 
     return job
+
+
+def can_download_job_evidence(*, job, user):
+
+    if not user.is_authenticated:
+        return False
+
+    # El responsable actual puede descargar las evidencias.
+    if job.assigned_to_id == user.pk:
+        return True
+
+    # Los trabajos individuales no tienen administrador.
+    if job.group_id is None:
+        return False
+
+    # Los administradores del grupo pueden descargar evidencias.
+    return GroupMember.objects.filter(
+        group_id=job.group_id,
+        user=user,
+        role=GroupMember.Role.ADMIN,
+    ).exists()
+
+
+def generate_job_evidence_zip(*, job, user):
+
+    # Obtener una versión actualizada del trabajo.
+    job = Job.objects.select_related("template").get(
+        pk=job.pk
+    )
+
+    # Validar permisos de descarga.
+    if not can_download_job_evidence(
+        job=job,
+        user=user,
+    ):
+        raise PermissionDenied(
+            "No tienes permiso para descargar estas evidencias."
+        )
+
+    # Obtener únicamente requisitos con fotografías.
+    slots = list(
+        job.photo_slots
+        .exclude(photo_path="")
+        .order_by("position")
+    )
+
+    if not slots:
+        raise ValidationError(
+            "El trabajo no contiene evidencias para descargar."
+        )
+
+    # Definir carpetas según la etapa.
+    stage_folders = {
+        TemplatePhoto.Stage.BEFORE: "01_Antes",
+        TemplatePhoto.Stage.DURING: "02_Durante",
+        TemplatePhoto.Stage.AFTER: "03_Despues",
+    }
+
+    # Crear un nombre descriptivo para el ZIP.
+    template_name = (
+        slugify(job.template.name)[:60] or "trabajo"
+    )
+
+    site_name = (
+        slugify(job.site_name)[:80] or "sitio"
+    )
+
+    zip_filename = (
+        f"{template_name}_{site_name}_"
+        f"{job.pk.hex[:8]}.zip"
+    )
+
+    # Crear un archivo temporal.
+    zip_buffer = TemporaryFile(mode="w+b")
+
+    try:
+        with ZipFile(
+            zip_buffer,
+            mode="w",
+            compression=ZIP_STORED,
+        ) as zip_file:
+
+            for slot in slots:
+
+                folder = stage_folders.get(
+                    slot.stage,
+                    "04_Otras",
+                )
+
+                title = (
+                    slugify(slot.title)[:100]
+                    or "evidencia"
+                )
+
+                extension = PurePosixPath(
+                    slot.photo_path.name
+                ).suffix.lower()
+
+                if extension not in (
+                    ".jpg",
+                    ".jpeg",
+                    ".png",
+                    ".webp",
+                ):
+                    extension = ".img"
+
+                filename = (
+                    f"{slot.position:02d}_"
+                    f"{title}{extension}"
+                )
+
+                archive_path = f"{folder}/{filename}"
+
+                # Recuperar el archivo desde el almacenamiento.
+                with slot.photo_path.storage.open(
+                    slot.photo_path.name,
+                    "rb",
+                ) as source:
+
+                    # Copiar la imagen original al ZIP.
+                    with zip_file.open(
+                        archive_path,
+                        mode="w",
+                        force_zip64=True,
+                    ) as destination:
+
+                        copyfileobj(
+                            source,
+                            destination,
+                        )
+
+        # Regresar al inicio para permitir su descarga.
+        zip_buffer.seek(0)
+
+    except FileNotFoundError as error:
+        zip_buffer.close()
+
+        raise ValidationError(
+            "Una de las evidencias no está disponible "
+            "en el almacenamiento. No se pudo generar el ZIP."
+        ) from error
+
+    except Exception:
+        zip_buffer.close()
+        raise
+
+    return zip_buffer, zip_filename

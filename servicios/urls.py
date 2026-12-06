@@ -69,6 +69,11 @@ urlpatterns = [
         views.job_detail,
         name="job_detail",
     ),
+    path(
+        "trabajos/<uuid:pk>/evidencias/descargar/",
+        views.job_evidence_download,
+        name="job_evidence_download",
+    ),
 
     path(
         "trabajos/<uuid:pk>/fotos/<uuid:slot_pk>/capturar/",

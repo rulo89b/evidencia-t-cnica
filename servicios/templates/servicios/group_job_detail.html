@@ -5,6 +5,14 @@
 
 {% block content %}
 
+{% if messages %}
+    {% for message in messages %}
+        <div class="message {{ message.tags }}" role="alert">
+            {{ message }}
+        </div>
+    {% endfor %}
+{% endif %}
+
 <h2>{{ job.site_name }}</h2>
 
 <p>Grupo: {{ group.name }}</p>
@@ -19,6 +27,8 @@
         </a>
     </p>
 {% endif %}
+
+{% include "servicios/partials/evidence_download.html" %}
 
 <h3>Evidencias fotográficas</h3>
 
